@@ -385,6 +385,9 @@ struct InitControl {
   // from inside the namespace before resuming the server, releasing the parked
   // `checkpoint` command (see RunInit and CheckpointCommand.java).
   const char *sentinel_file;
+  // Whether `criu dump` should LZ4-compress the memory image (criu_bin was built
+  // with CONFIG_LZ4; see CriuSupportsCompression).
+  bool compress;
 };
 
 // Reads a small unsigned decimal from `path` (e.g. server.pid.txt). Returns -1
@@ -558,6 +561,12 @@ bool RunCriuDump(const InitControl *ctl, bool leave_running) {
   // of the dumped tree, so this is self-consistent.
   argv[i++] = "--file-locks";
   argv[i++] = "--unprivileged";
+  // LZ4-compress the memory image when this criu build supports it, shrinking
+  // $output_base/criu/ (see CriuSupportsCompression). Restore auto-scales the
+  // decode thread pool with --decompress-threads 0.
+  if (ctl->compress) {
+    argv[i++] = "--compress";
+  }
   argv[i++] = "--log-file";
   argv[i++] = logfile;
   argv[i++] = "-v4";
@@ -1227,6 +1236,39 @@ string CriuBinary() {
   return criu.empty() ? "criu" : criu;
 }
 
+string ResolveCriuBinary();
+
+// Whether the resolved criu binary was built with LZ4 support (CONFIG_LZ4).
+// `criu check --feature compress` would answer this directly, but host-side it
+// trips criu's CAP_CHECKPOINT_RESTORE gate and exits before the feature check.
+// Instead we scan `criu --help`, whose `--compress`/`--decompress-threads`
+// block is itself `#ifdef CONFIG_LZ4`-gated, so its presence is an equivalent,
+// capability-free probe. Cached: the binary does not change within a run.
+bool CriuSupportsCompression() {
+  static const bool supported = [] {
+    const string criu = ResolveCriuBinary();
+    if (criu.empty()) {
+      return false;
+    }
+    // Redirect stderr to stdout so the whole usage text is captured; some criu
+    // builds print usage on stderr.
+    const string cmd = "'" + criu + "' --help 2>&1";
+    FILE *p = popen(cmd.c_str(), "r");
+    if (p == nullptr) {
+      return false;
+    }
+    string out;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), p)) > 0) {
+      out.append(buf, n);
+    }
+    pclose(p);
+    return out.find("--compress") != string::npos;
+  }();
+  return supported;
+}
+
 // Reads a small sysctl-style file (e.g. /proc/sys/...) and returns its trimmed
 // contents, or "" if it cannot be read (the knob is absent on this kernel).
 string ReadSysctl(const char *path) {
@@ -1288,6 +1330,7 @@ struct InitControlStorage {
     ctl.server_info_file = server_info_file.c_str();
     ctl.server_info_snapshot = server_info_snapshot.c_str();
     ctl.sentinel_file = sentinel_file.c_str();
+    ctl.compress = CriuSupportsCompression();
   }
 };
 
@@ -1370,7 +1413,11 @@ bool CriuPreflight(std::string *error) {
                   << (userns_clone.empty() ? "(absent)" : userns_clone)
                   << " max_user_namespaces="
                   << (max_userns.empty() ? "(absent)" : max_userns)
-                  << " criu=" << (criu_path.empty() ? "(not found)" : criu_path);
+                  << " criu=" << (criu_path.empty() ? "(not found)" : criu_path)
+                  << " lz4_compression="
+                  << (criu_path.empty()               ? "(n/a)"
+                      : CriuSupportsCompression() ? "yes"
+                                                  : "no");
 
   vector<string> problems;
 
@@ -1599,6 +1646,15 @@ bool CriuRestore(const blaze_util::Path &output_base) {
       images_dir.GetRelative("restore.log").AsNativePath(),
       "-v4",
   };
+
+  // If this criu build supports LZ4 (so the image may be compressed), let it
+  // auto-scale the decode/zero-fill worker pool to the available CPUs. Harmless
+  // for an uncompressed image. Gated on the same probe as --compress so an old
+  // criu without the option is never handed a flag it does not recognize.
+  if (CriuSupportsCompression()) {
+    fg_argv.push_back("--decompress-threads");
+    fg_argv.push_back("0");
+  }
 
   // criu inherits the launcher's environment.
   vector<string> env;

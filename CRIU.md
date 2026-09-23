@@ -190,6 +190,15 @@ The dump runs inside the namespace, so:
 The launcher records the checkpointed namespace-local pid in `$OB/criu/ns-pid`
 so restore can locate the revived server.
 
+If the `criu` binary was built with LZ4 support (`CONFIG_LZ4`), the dump is taken
+with `--compress`, shrinking the memory image under `$OB/criu/`. The launcher
+autodetects this by scanning `criu --help` for the `--compress` option, which is
+compiled in only with LZ4 (a host-side `criu check --feature compress` cannot be
+used — it trips the `CAP_CHECKPOINT_RESTORE` gate first). An older `criu` without
+LZ4 simply dumps uncompressed. On restore, when the same probe passes, the
+launcher passes `--decompress-threads 0` so criu auto-scales the decode worker
+pool to the available CPUs; this is harmless for an uncompressed image.
+
 `criu` must be on the launcher's `PATH` (it is the launcher process that the
 init inherits its environment from). If `criu` lives somewhere non-standard
 (e.g. `/usr/local/sbin`), add it to `PATH` or set `BAZEL_CRIU_BINARY` to its
