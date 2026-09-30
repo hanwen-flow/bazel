@@ -134,6 +134,21 @@ int ExecuteDaemonInNamespace(
 // its new host pid so a host-side client can attach. Returns true on success.
 bool CriuRestore(const blaze_util::Path &output_base);
 
+// Tears down a namespaced server that still owns `server_dir`'s output base, if
+// one is present, so a launcher about to restore or cold-start a server does
+// not leak it. A namespaced server records its persistent init's host pid in
+// server/server.init_host_pid; killing that init (PID 1 of the server's PID
+// namespace) makes the kernel reap the whole namespace. server.pid.txt holds
+// only the namespace-local pid and the server's own host pid is not a
+// process-group leader, so neither is directly killable from the host -- the
+// init host pid is. The recorded pid is validated (still a live namespaced
+// init) before it is signalled, so a recycled host pid is never mistaken for
+// our init. Safe to call from a non-CRIU launcher: a plain bazel taking over
+// the output base uses it to reap a leftover --criu server. Returns true iff a
+// namespaced server was found and torn down. A no-op returning false when no
+// namespaced server is recorded (the common case).
+bool KillNamespacedServer(const blaze_util::Path &server_dir);
+
 }  // namespace blaze
 
 #endif  // BAZEL_SRC_MAIN_CPP_BLAZE_CRIU_H_

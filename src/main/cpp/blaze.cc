@@ -967,10 +967,20 @@ static void ConnectOrDie(const OptionProcessor &option_processor,
 static void EnsurePreviousServerProcessTerminated(
     const blaze_util::Path &server_dir, const StartupOptions &startup_options,
     LoggingInfo *logging_info) {
+  // A namespaced --criu server (possibly left by an earlier --criu invocation
+  // this launcher cannot attach to) is not reachable through server.pid.txt or
+  // its host pid; reap it by its recorded init host pid so this cold start does
+  // not leak it. Runs regardless of whether *this* launcher is in CRIU mode: a
+  // plain bazel taking over the output base must tear down a leftover
+  // namespaced server too.
+  if (KillNamespacedServer(server_dir)) {
+    logging_info->SetRestartReasonIfNotSet(SERVER_UNRESPONSIVE);
+  }
+
   // In CRIU mode server.pid.txt holds the server's *namespace-local* pid, which
   // is meaningless on the host: KillServerProcess would killpg() an unrelated
-  // host process group. We only reach a cold start here after failing to attach
-  // to or restore any existing server, so there is nothing host-killable to do.
+  // host process group. The namespaced teardown above is the only host-killable
+  // action in that mode.
   if (CriuModeActive()) {
     return;
   }
@@ -1290,6 +1300,11 @@ static ATTRIBUTE_NORETURN void RunClientServerMode(
       if (CriuModeActive() &&
           CriuCheckpointExists(startup_options.output_base, install_md5)) {
         BAZEL_LOG(USER) << "No server running; restoring CRIU checkpoint.";
+        // A wedged leftover namespaced server (its init alive but gRPC
+        // unresponsive, so Connect failed above) would otherwise keep running
+        // beside the one we are about to restore into a fresh namespace. Reap
+        // it first. A no-op in the common case where nothing is left over.
+        KillNamespacedServer(server_dir);
         if (CriuRestore(startup_options.output_base)) {
           if (server->Connect()) {
             // Refresh server/cmdline to match the binary that owns this

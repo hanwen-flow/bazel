@@ -43,6 +43,14 @@ constexpr char kCriuImagesSubdir[] = "criu";
 // trailing newline (the server parses it with a strict Integer.parseInt). Must
 // match the name used by CommandServer/HostPidFileWatcher on the Java side.
 constexpr char kHostPidFile[] = "server.host_pid";
+// File (under $output_base/server) recording the persistent init's *host* pid.
+// The init is PID 1 of the server's PID namespace; killing it makes the kernel
+// reap the whole namespace (the server included). Neither server.pid.txt (a
+// namespace-local pid, meaningless on the host) nor server.host_pid (the server
+// is not a process-group leader) is a host-killable handle for the tree, so
+// this is what a launcher taking over the output base signals to tear a
+// leftover namespaced server down. See KillNamespacedServer.
+constexpr char kInitHostPidFile[] = "server.init_host_pid";
 // File (inside the images dir) recording the checkpointed namespace-local pid,
 // written at checkpoint time. Restore uses it to find the restored server
 // without trusting bazel's mutable server.pid.txt. Matches horapha's
@@ -1125,6 +1133,19 @@ bool WriteHostPidFile(const blaze_util::Path &server_dir, int host_pid) {
   return true;
 }
 
+// Records the persistent init's host pid in server/server.init_host_pid so a
+// later launcher can find and reap the namespaced server tree (see
+// KillNamespacedServer). Best-effort: a failure only means a leftover server
+// cannot be torn down automatically, so it is logged but not fatal.
+void WriteInitHostPidFile(const blaze_util::Path &server_dir, int init_host_pid) {
+  const blaze_util::Path path = server_dir.GetRelative(kInitHostPidFile);
+  if (!blaze_util::WriteFile(std::to_string(init_host_pid), path)) {
+    BAZEL_LOG(WARNING) << "criu: could not write " << path.AsPrintablePath()
+                       << "; a leftover namespaced server will not be reaped "
+                          "automatically.";
+  }
+}
+
 // Reads the server's advertised pid from the ServerInfo proto at `path` into
 // *pid. Returns false if the file is missing, empty, or not a valid ServerInfo.
 bool ReadRawprotoPid(const blaze_util::Path &path, int *pid) {
@@ -1229,6 +1250,32 @@ bool ReadPidFile(const blaze_util::Path &path, int *pid) {
   string bufstr;
   return blaze_util::ReadFile(path, &bufstr, 32) &&
          blaze_util::safe_strto32(Stripped(bufstr), pid);
+}
+
+// Returns true if host pid `pid` is a live namespaced init: it is PID 1 of a
+// PID namespace nested below the launcher's own (its /proc NSpid line has more
+// than one field and the innermost pid is 1). That is the signature of the
+// persistent init that holds a namespaced server open. Checking it before we
+// signal guards against killing an unrelated host process that recycled the
+// recorded pid after the original init died: such a process lives in the host's
+// own PID namespace and so fails the nested-namespace test.
+bool IsNamespacedInit(int pid) {
+  int inner;
+  return InnerNsPid(pid, &inner) && inner == 1;
+}
+
+// Waits up to `timeout_secs` for host pid `pid` to disappear. kill(pid, 0)
+// probes existence without signalling; ESRCH means it is gone.
+bool AwaitPidGone(int pid, int timeout_secs) {
+  auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(timeout_secs);
+  while (kill(pid, 0) == 0) {
+    if (std::chrono::steady_clock::now() > deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  return true;
 }
 
 string CriuBinary() {
@@ -1391,6 +1438,42 @@ bool ControlRequest(const blaze_util::Path &output_base, const string &cmd,
 
 }  // namespace
 
+bool KillNamespacedServer(const blaze_util::Path &server_dir) {
+  const blaze_util::Path init_pid_file = server_dir.GetRelative(kInitHostPidFile);
+  int init_pid;
+  if (!ReadPidFile(init_pid_file, &init_pid) || init_pid <= 0) {
+    return false;  // no namespaced server was ever recorded here
+  }
+  // The recorded pid may be stale (the init already exited) or, worse, recycled
+  // to an unrelated host process; only signal a pid that is still a namespaced
+  // init. Either way the record is obsolete, so drop it.
+  if (!IsNamespacedInit(init_pid)) {
+    blaze_util::UnlinkPath(init_pid_file);
+    return false;
+  }
+  BAZEL_LOG(USER) << "Tearing down leftover namespaced server (init host pid "
+                  << init_pid << ").";
+  // Killing PID 1 of the namespace makes the kernel SIGKILL every other process
+  // in it -- the server and any in-flight criu helper -- so one signal reaps
+  // the whole tree.
+  if (kill(init_pid, SIGKILL) != 0 && errno != ESRCH) {
+    BAZEL_LOG(WARNING) << "criu: could not kill namespaced init " << init_pid
+                       << ": " << blaze_util::GetLastErrorString();
+    return false;
+  }
+  if (!AwaitPidGone(init_pid, /*timeout_secs=*/10)) {
+    BAZEL_LOG(WARNING) << "criu: namespaced init " << init_pid
+                       << " did not exit after SIGKILL.";
+    return false;
+  }
+  // These identity files would otherwise make the next launcher believe a
+  // server (or a namespaced init) still owns this output base.
+  blaze_util::UnlinkPath(init_pid_file);
+  blaze_util::UnlinkPath(server_dir.GetRelative(kHostPidFile));
+  blaze_util::UnlinkPath(server_dir.GetRelative(kServerPidFile));
+  return true;
+}
+
 bool CriuPreflight(std::string *error) {
   if (!CriuModeActive()) {
     return true;
@@ -1552,6 +1635,10 @@ int ExecuteDaemonInNamespace(const blaze_util::Path &exe,
         << ") reachable.";
   }
 
+  // Record the init so a later launcher taking over this output base can reap
+  // the whole namespace tree (see KillNamespacedServer).
+  WriteInitHostPidFile(server_dir, init_host_pid);
+
   *server_startup = new AlwaysAliveServerStartup();
   return host_pid;
 }
@@ -1705,6 +1792,9 @@ bool CriuRestore(const blaze_util::Path &output_base) {
   if (host_pid < 0) {
     return false;
   }
+  // Record the revived init so a later launcher taking over this output base
+  // can reap the whole namespace tree (see KillNamespacedServer).
+  WriteInitHostPidFile(server_dir, init_host_pid);
   BAZEL_LOG(USER) << "Restored; server reachable at host pid " << host_pid;
   return true;
 }
