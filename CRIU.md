@@ -288,6 +288,79 @@ done
   disabled; enable them (see Prerequisites).
 * **Reset everything:** `rm -rf "$OB"` and start over from step 2.
 
+## Alternative design: JVM CRaC instead of raw CRIU
+
+The mode above drives **raw CRIU** against the server treated as an opaque
+process: the launcher builds a namespace, quiesces the server by hand, and
+freezes the whole image from the outside. OpenJDK
+[CRaC](https://openjdk.org/projects/crac) (Coordinated Restore at Checkpoint)
+is an alternative that would move the server into its own checkpoint. CRaC still
+uses CRIU underneath (its default `criuengine`), but the JVM cooperates in the
+snapshot through the `jdk.crac` API rather than being frozen blind. This section
+sketches what a CRaC-based implementation would look like and how it compares.
+
+### What CRaC would change
+
+* **Quiescence becomes a lifecycle callback, not a sentinel park.** Instead of
+  `CheckpointCommand` creating `checkpoint.sentinel` and polling until the
+  launcher removes it, the server registers a `Resource` on
+  `jdk.crac.Core.getGlobalContext()`. Its `beforeCheckpoint` takes the exclusive
+  command lock, GCs, shrinks interners, and flushes logs (the work the current
+  command does); its `afterRestore` restarts idle tasks and re-reads the wall
+  clock. This replaces the sentinel protocol, the `ControlSignalHandler`
+  `SIGWINCH` poke, and the `server.host_pid` reconciliation, because the resumed
+  JVM now runs code on restore and can rewrite `server_info.rawproto` itself.
+* **Triggering is a JVM command, not a control socket.** Checkpoint is
+  `jcmd <pid> JDK.checkpoint` (or `Core.checkpointRestore()`) with
+  `-XX:CRaCCheckpointTo=$OB/criu`; restore is `java -XX:CRaCRestoreFrom=$OB/criu`,
+  which the launcher exec's in place of a cold start. The in-namespace
+  `bazel-criu.sock` init is no longer needed to *drive* the dump.
+* **Open file descriptors must be closed explicitly.** This is the load-bearing
+  difference. Raw CRIU dumps the gRPC socket, command port, netty epoll fd, and
+  log streams as part of the image and relies on `--tcp-close` severing the
+  client connection while a *file* (the sentinel) survives. CRaC instead
+  **aborts the checkpoint** if any JDK-opened fd is still open
+  (`jdk.crac.impl.CheckpointOpenSocketException`), so `beforeCheckpoint` must
+  close the gRPC server, the command-port `ServerSocket`, the cookie/rawproto
+  streams, and stop netty's event loops, and `afterRestore` must reopen them.
+  Native-opened fds (netty epoll, `libunix_jni`) are **not** covered by CRaC's
+  fd policy and still need CRIU to handle them or an
+  `-XX:CRaCAllowedOpenFilePrefixes` allowance.
+
+### What carries over unchanged
+
+* **The namespace / PID machinery.** CRaC's CRIU restores each task under its
+  *original* PID, which must be free on the host or restore fails
+  (`Can't fork for N: File exists`). The PID-namespace-under-init setup that
+  gives the server a reproducible low PID is still the cleanest way to guarantee
+  that, so most of `blaze_criu.cc`'s namespace, init, and preflight code stays.
+* **File-backed native libraries.** CRIU under CRaC has the same
+  deleted-but-mapped `.so` limitation, so the `JniLoader` loose-install-base
+  patch and the netty/zstd-jni redirects to `$OB/jni/` remain necessary (JNI
+  libraries cannot be unloaded, so they cannot be closed as CRaC resources).
+* **`--watchfs` still disabled**, LZ4 compression still applies, and the
+  `criu` prerequisites are unchanged.
+
+### Trade-offs
+
+* **Simpler:** removes the sentinel protocol, the `SIGWINCH`/host-pid
+  reconciliation, and the ad-hoc quiescence; gives socket and clock handling a
+  defined lifecycle instead of surviving by luck.
+* **Harder:** every open fd must be enumerated and closed or the checkpoint
+  aborts (raw CRIU sidesteps this entirely); the runtime gains a hard dependency
+  on a **CRaC-enabled JDK** (Azul Zulu, BellSoft Liberica, or the project's own
+  builds) where the current mode works with any JDK plus a system `criu`.
+* **Privilege regression risk:** CRaC's documented path is a setuid-root `criu`
+  binary. Keeping the current rootless-no-`sudo` property requires deliberately
+  running criuengine with `--unprivileged` inside the same owned user namespace
+  as today.
+
+Net: CRaC is the better long-term design for the *Java side* (an explicit
+resource lifecycle in place of the sentinel park and signal poke), but it does
+not remove the *launcher-side* namespace/PID/native-lib work, which exists to
+make CRIU itself succeed rootlessly and is orthogonal to the CRaC-vs-raw-CRIU
+choice.
+
 ## Notes
 
 * This mode is a research experiment. Multi-server and cleanup edge cases are not
