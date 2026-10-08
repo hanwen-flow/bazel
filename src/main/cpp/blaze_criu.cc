@@ -1709,6 +1709,7 @@ bool CriuRestore(const blaze_util::Path &output_base) {
   // criu restore runs as the foreground command of a fresh namespace; the init
   // adopts the --restore-detached tree and then persists, holding the namespace
   // open exactly as a fresh namespaced start would.
+  const uint64_t restore_start_millis = GetMillisecondsMonotonic();
   vector<string> fg_argv = {
       CriuBinary(),
       "restore",
@@ -1761,6 +1762,11 @@ bool CriuRestore(const blaze_util::Path &output_base) {
                     << images_dir.GetRelative("restore.log").AsPrintablePath();
     return false;
   }
+  BAZEL_LOG(USER) << "criu: restore took "
+                  << DurationMillis(restore_start_millis,
+                                    GetMillisecondsMonotonic())
+                         .millis
+                  << "ms.";
 
   // Recover server_info.rawproto from the checkpoint-time snapshot if the live
   // file is gone (a graceful `bazel shutdown` between checkpoints deletes it).
@@ -1810,6 +1816,7 @@ int CriuCheckpoint(const blaze_util::Path &output_base,
                   << " -> " << images_dir.AsPrintablePath();
 
   // The dump can take a while for a large heap; allow several minutes.
+  const uint64_t dump_start_millis = GetMillisecondsMonotonic();
   string response;
   if (!ControlRequest(output_base, cmd, /*timeout_secs=*/300, &response)) {
     BAZEL_LOG(USER)
@@ -1818,6 +1825,12 @@ int CriuCheckpoint(const blaze_util::Path &output_base,
         << " (is a --criu server running?).";
     return 1;
   }
+  BAZEL_LOG(USER) << "criu: " << (stop ? "checkpoint+stop" : "checkpoint")
+                  << " took "
+                  << DurationMillis(dump_start_millis,
+                                    GetMillisecondsMonotonic())
+                         .millis
+                  << "ms.";
   // Responses are "OK <msg>" / "ERR <msg>".
   if (response.compare(0, 2, "OK") == 0) {
     // Record which binary produced this checkpoint so a later restore can
